@@ -12,6 +12,7 @@ import org.apache.flink.util.Collector;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.konkov.streaming.service.CurrencyConverter;
 
 public class CurrencyConversionFunction
         extends KeyedBroadcastProcessFunction<
@@ -128,8 +129,10 @@ public class CurrencyConversionFunction
          */
 
         double convertedAmount =
-                transaction.getAmount()
-                        * exchangeRate.getRate();
+                CurrencyConverter.convert(
+                        transaction.getAmount(),
+                        exchangeRate.getRate()
+                );
 
         ConvertedTransaction convertedTransaction =
                 new ConvertedTransaction(
