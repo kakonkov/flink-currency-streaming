@@ -1,6 +1,7 @@
 package com.konkov.streaming;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.konkov.streaming.function.CurrencyConversionFunction;
 import com.konkov.streaming.model.AccountTransactionMetrics;
 import com.konkov.streaming.model.ConvertedTransaction;
 import com.konkov.streaming.model.ExchangeRate;
@@ -12,6 +13,11 @@ import org.apache.flink.api.common.serialization.SimpleStringSchema;
 import org.apache.flink.api.common.state.MapStateDescriptor;
 import org.apache.flink.api.common.typeinfo.Types;
 
+import org.apache.flink.configuration.CheckpointingOptions;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.ExternalizedCheckpointRetention;
+import org.apache.flink.configuration.RestartStrategyOptions;
+
 import org.apache.flink.connector.base.DeliveryGuarantee;
 import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
 import org.apache.flink.connector.kafka.sink.KafkaSink;
@@ -22,7 +28,6 @@ import org.apache.flink.streaming.api.datastream.BroadcastStream;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.KeyedStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.functions.co.KeyedBroadcastProcessFunction;
 import org.apache.flink.streaming.api.functions.windowing.ProcessWindowFunction;
 import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
 import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
@@ -35,21 +40,107 @@ public class StreamingApplication {
 
     public static void main(String[] args) throws Exception {
 
+        /*
+         * ============================================================
+         * 1. FLINK ENVIRONMENT
+         * ============================================================
+         */
+
         StreamExecutionEnvironment env =
                 StreamExecutionEnvironment.getExecutionEnvironment();
 
-        ObjectMapper objectMapper = new ObjectMapper();
+        /*
+         * ============================================================
+         * 2. CHECKPOINTING
+         * ============================================================
+         */
+
+        // Создаём checkpoint каждые 10 секунд
+        env.enableCheckpointing(10_000);
+
+        // Одновременно выполняется максимум один checkpoint
+        env.getCheckpointConfig()
+                .setMaxConcurrentCheckpoints(1);
+
+        // Минимальная пауза между checkpoint'ами
+        env.getCheckpointConfig()
+                .setMinPauseBetweenCheckpoints(5_000);
+
+        // Если checkpoint выполняется дольше минуты,
+        // считаем его неуспешным
+        env.getCheckpointConfig()
+                .setCheckpointTimeout(60_000);
+
+        // Сохраняем externalized checkpoint
+        // даже после отмены job
+        env.getCheckpointConfig()
+                .setExternalizedCheckpointRetention(
+                        ExternalizedCheckpointRetention
+                                .RETAIN_ON_CANCELLATION
+                );
 
         /*
-         * 1. TRANSACTIONS SOURCE
+         * ============================================================
+         * 3. CHECKPOINT STORAGE + RESTART STRATEGY
+         * ============================================================
          */
+
+        Configuration config = new Configuration();
+
+        // Храним checkpoints в filesystem
+        config.set(
+                CheckpointingOptions.CHECKPOINT_STORAGE,
+                "filesystem"
+        );
+
+        // Путь для checkpoint'ов
+        config.set(
+                CheckpointingOptions.CHECKPOINTS_DIRECTORY,
+                "file:///D:/Projects/flink-currency-streaming/checkpoints"
+        );
+
+        // Restart strategy = fixed delay
+        config.set(
+                RestartStrategyOptions.RESTART_STRATEGY,
+                "fixed-delay"
+        );
+
+        // Максимум 3 рестарта
+        config.set(
+                RestartStrategyOptions
+                        .RESTART_STRATEGY_FIXED_DELAY_ATTEMPTS,
+                3
+        );
+
+        // Пауза между рестартами = 5 секунд
+        config.set(
+                RestartStrategyOptions
+                        .RESTART_STRATEGY_FIXED_DELAY_DELAY,
+                Duration.ofSeconds(5)
+        );
+
+        env.configure(config);
+
+        ObjectMapper objectMapper =
+                new ObjectMapper();
+
+        /*
+         * ============================================================
+         * 4. TRANSACTIONS KAFKA SOURCE
+         * ============================================================
+         */
+
         KafkaSource<String> transactionSource =
                 KafkaSource.<String>builder()
                         .setBootstrapServers("localhost:9092")
                         .setTopics("transactions")
                         .setGroupId("flink-currency-converter")
-                        .setStartingOffsets(OffsetsInitializer.earliest())
-                        .setValueOnlyDeserializer(new SimpleStringSchema())
+                        .setStartingOffsets(
+                                OffsetsInitializer.earliest()
+                        )
+                        .setValueOnlyDeserializer(
+                                new SimpleStringSchema()
+                        )
                         .build();
 
         DataStream<String> transactionJson =
@@ -59,13 +150,17 @@ public class StreamingApplication {
                         "Kafka Transactions Source"
                 );
 
+        /*
+         * JSON -> Transaction
+         */
         DataStream<Transaction> transactions =
                 transactionJson.map(
                         new MapFunction<String, Transaction>() {
 
                             @Override
-                            public Transaction map(String json)
-                                    throws Exception {
+                            public Transaction map(
+                                    String json
+                            ) throws Exception {
 
                                 return objectMapper.readValue(
                                         json,
@@ -76,15 +171,24 @@ public class StreamingApplication {
                 );
 
         /*
-         * 2. EXCHANGE RATE SOURCE
+         * ============================================================
+         * 5. EXCHANGE RATE KAFKA SOURCE
+         * ============================================================
          */
+
         KafkaSource<String> exchangeRateSource =
                 KafkaSource.<String>builder()
                         .setBootstrapServers("localhost:9092")
                         .setTopics("exchange-rates")
-                        .setGroupId("flink-exchange-rate-consumer")
-                        .setStartingOffsets(OffsetsInitializer.earliest())
-                        .setValueOnlyDeserializer(new SimpleStringSchema())
+                        .setGroupId(
+                                "flink-exchange-rate-consumer"
+                        )
+                        .setStartingOffsets(
+                                OffsetsInitializer.earliest()
+                        )
+                        .setValueOnlyDeserializer(
+                                new SimpleStringSchema()
+                        )
                         .build();
 
         DataStream<String> exchangeRateJson =
@@ -94,13 +198,17 @@ public class StreamingApplication {
                         "Kafka Exchange Rate Source"
                 );
 
+        /*
+         * JSON -> ExchangeRate
+         */
         DataStream<ExchangeRate> exchangeRates =
                 exchangeRateJson.map(
                         new MapFunction<String, ExchangeRate>() {
 
                             @Override
-                            public ExchangeRate map(String json)
-                                    throws Exception {
+                            public ExchangeRate map(
+                                    String json
+                            ) throws Exception {
 
                                 return objectMapper.readValue(
                                         json,
@@ -111,133 +219,69 @@ public class StreamingApplication {
                 );
 
         /*
-         * 3. BROADCAST STATE
+         * ============================================================
+         * 6. BROADCAST STATE
+         * ============================================================
          */
+
         MapStateDescriptor<String, ExchangeRate>
                 exchangeRateStateDescriptor =
                 new MapStateDescriptor<>(
                         "exchange-rates-state",
                         Types.STRING,
-                        Types.POJO(ExchangeRate.class)
+                        Types.POJO(
+                                ExchangeRate.class
+                        )
                 );
 
-        BroadcastStream<ExchangeRate> broadcastExchangeRates =
+        BroadcastStream<ExchangeRate>
+                broadcastExchangeRates =
                 exchangeRates.broadcast(
                         exchangeRateStateDescriptor
                 );
 
         /*
-         * 4. KEY TRANSACTIONS BY ACCOUNT
+         * ============================================================
+         * 7. KEY TRANSACTIONS
+         * ============================================================
          */
-        KeyedStream<Transaction, String> keyedTransactions =
+
+        KeyedStream<Transaction, String>
+                keyedTransactions =
                 transactions.keyBy(
                         Transaction::getAccountId
                 );
 
         /*
-         * 5. CONNECT TRANSACTIONS WITH EXCHANGE RATE STREAM
+         * ============================================================
+         * 8. CURRENCY CONVERSION
+         * ============================================================
+         *
+         * Для controlled fault-tolerance теста parallelism = 1.
+         *
+         * Иначе каждый parallel subtask имеет собственный
+         * operator state и каждый может отдельно инициировать failure.
          */
-        DataStream<ConvertedTransaction> convertedTransactions =
+
+        DataStream<ConvertedTransaction>
+                convertedTransactions =
                 keyedTransactions
-                        .connect(broadcastExchangeRates)
+                        .connect(
+                                broadcastExchangeRates
+                        )
                         .process(
-                                new KeyedBroadcastProcessFunction<
-                                        String,
-                                        Transaction,
-                                        ExchangeRate,
-                                        ConvertedTransaction>() {
-
-                                    @Override
-                                    public void processBroadcastElement(
-                                            ExchangeRate exchangeRate,
-                                            Context ctx,
-                                            Collector<ConvertedTransaction> out
-                                    ) throws Exception {
-
-                                        String key =
-                                                exchangeRate.getSourceCurrency()
-                                                        + "-"
-                                                        + exchangeRate.getTargetCurrency();
-
-                                        ctx
-                                                .getBroadcastState(
-                                                        exchangeRateStateDescriptor
-                                                )
-                                                .put(
-                                                        key,
-                                                        exchangeRate
-                                                );
-
-                                        System.out.println(
-                                                "Exchange rate updated: "
-                                                        + key
-                                                        + " = "
-                                                        + exchangeRate.getRate()
-                                        );
-                                    }
-
-                                    @Override
-                                    public void processElement(
-                                            Transaction transaction,
-                                            ReadOnlyContext ctx,
-                                            Collector<ConvertedTransaction> out
-                                    ) throws Exception {
-
-                                        String key =
-                                                transaction.getCurrency()
-                                                        + "-EUR";
-
-                                        ExchangeRate exchangeRate =
-                                                ctx
-                                                        .getBroadcastState(
-                                                                exchangeRateStateDescriptor
-                                                        )
-                                                        .get(key);
-
-                                        if (exchangeRate == null) {
-
-                                            System.out.println(
-                                                    "No exchange rate available for "
-                                                            + key
-                                                            + ". Transaction skipped: "
-                                                            + transaction.getTransactionId()
-                                            );
-
-                                            return;
-                                        }
-
-                                        double convertedAmount =
-                                                transaction.getAmount()
-                                                        * exchangeRate.getRate();
-
-                                        ConvertedTransaction convertedTransaction =
-                                                new ConvertedTransaction(
-                                                        transaction.getTransactionId(),
-                                                        transaction.getAccountId(),
-                                                        transaction.getAmount(),
-                                                        transaction.getCurrency(),
-                                                        convertedAmount,
-                                                        exchangeRate.getTargetCurrency(),
-                                                        exchangeRate.getRate(),
-                                                        transaction.getTimestamp()
-                                                );
-
-                                        out.collect(
-                                                convertedTransaction
-                                        );
-                                    }
-                                }
-                        );
+                                new CurrencyConversionFunction(
+                                        exchangeRateStateDescriptor
+                                )
+                        )
+                        .setParallelism(1);
 
         /*
-         * 6. ASSIGN EVENT TIME + WATERMARKS
-         *
-         * Transaction timestamp is used as Event Time.
-         * We allow events to arrive up to 5 seconds out of order.
-         *
-         * withIdleness prevents an idle Kafka partition
-         * from blocking the global watermark.
+         * ============================================================
+         * 9. EVENT TIME + WATERMARKS
+         * ============================================================
          */
+
         DataStream<ConvertedTransaction>
                 convertedTransactionsWithWatermarks =
                 convertedTransactions
@@ -255,16 +299,17 @@ public class StreamingApplication {
                                                         transaction,
                                                         recordTimestamp
                                                 ) ->
-                                                        transaction.getTimestamp()
+                                                        transaction
+                                                                .getTimestamp()
                                         )
                         );
 
         /*
-         * 7. 10-SECOND EVENT-TIME WINDOW
-         *
-         * Temporary 10 seconds for testing.
-         * Later we will change this to 5 minutes.
+         * ============================================================
+         * 10. 5-MINUTE TUMBLING WINDOW
+         * ============================================================
          */
+
         DataStream<AccountTransactionMetrics> metrics =
                 convertedTransactionsWithWatermarks
                         .keyBy(
@@ -297,6 +342,7 @@ public class StreamingApplication {
                                                 ConvertedTransaction transaction :
                                                 elements
                                         ) {
+
                                             count++;
 
                                             total +=
@@ -309,7 +355,7 @@ public class StreamingApplication {
                                                         ? 0.0
                                                         : total / count;
 
-                                        AccountTransactionMetrics metrics =
+                                        AccountTransactionMetrics result =
                                                 new AccountTransactionMetrics(
                                                         accountId,
                                                         context
@@ -323,26 +369,17 @@ public class StreamingApplication {
                                                         average
                                                 );
 
-                                        out.collect(metrics);
+                                        out.collect(result);
                                     }
                                 }
                         );
 
-        DataStream<String> metricsJson =
-                metrics.map(
-                        new MapFunction<AccountTransactionMetrics, String>() {
-                            @Override
-                            public String map(
-                                    AccountTransactionMetrics metrics
-                            ) throws Exception {
-                                return objectMapper.writeValueAsString(metrics);
-                            }
-                        }
-                );
-
         /*
-         * 8. CONVERT CONVERTED TRANSACTION TO JSON
+         * ============================================================
+         * 11. CONVERTED TRANSACTION -> JSON
+         * ============================================================
          */
+
         DataStream<String> convertedJson =
                 convertedTransactions.map(
                         new MapFunction<
@@ -363,8 +400,36 @@ public class StreamingApplication {
                 );
 
         /*
-         * 9. KAFKA SINK
+         * ============================================================
+         * 12. METRICS -> JSON
+         * ============================================================
          */
+
+        DataStream<String> metricsJson =
+                metrics.map(
+                        new MapFunction<
+                                AccountTransactionMetrics,
+                                String>() {
+
+                            @Override
+                            public String map(
+                                    AccountTransactionMetrics metrics
+                            ) throws Exception {
+
+                                return objectMapper
+                                        .writeValueAsString(
+                                                metrics
+                                        );
+                            }
+                        }
+                );
+
+        /*
+         * ============================================================
+         * 13. CONVERTED TRANSACTION KAFKA SINK
+         * ============================================================
+         */
+
         KafkaSink<String> convertedTransactionSink =
                 KafkaSink.<String>builder()
                         .setBootstrapServers(
@@ -386,12 +451,23 @@ public class StreamingApplication {
                         )
                         .build();
 
+        /*
+         * ============================================================
+         * 14. METRICS KAFKA SINK
+         * ============================================================
+         */
+
         KafkaSink<String> metricsSink =
                 KafkaSink.<String>builder()
-                        .setBootstrapServers("localhost:9092")
+                        .setBootstrapServers(
+                                "localhost:9092"
+                        )
                         .setRecordSerializer(
-                                KafkaRecordSerializationSchema.builder()
-                                        .setTopic("transaction-metrics")
+                                KafkaRecordSerializationSchema
+                                        .builder()
+                                        .setTopic(
+                                                "transaction-metrics"
+                                        )
                                         .setValueSerializationSchema(
                                                 new SimpleStringSchema()
                                         )
@@ -403,13 +479,15 @@ public class StreamingApplication {
                         .build();
 
         /*
-         * 10. OUTPUTS
+         * ============================================================
+         * 15. OUTPUTS
+         * ============================================================
          */
 
-        // Converted transactions -> console
+        // Для отладки
         convertedTransactions.print();
 
-        // Window metrics -> console
+        // Оконная агрегация
         metrics.print();
 
         // Converted transactions -> Kafka
@@ -417,11 +495,17 @@ public class StreamingApplication {
                 convertedTransactionSink
         );
 
-        metricsJson.sinkTo(metricsSink);
+        // Window metrics -> Kafka
+        metricsJson.sinkTo(
+                metricsSink
+        );
 
         /*
-         * 11. START FLINK JOB
+         * ============================================================
+         * 16. START FLINK JOB
+         * ============================================================
          */
+
         env.execute(
                 "Kafka Currency Conversion Job"
         );
