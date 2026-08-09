@@ -1,9 +1,15 @@
 package com.konkov.streaming;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+
+import com.konkov.streaming.config.AppConfig;
+
 import com.konkov.streaming.function.CurrencyConversionFunction;
+import com.konkov.streaming.function.TransactionParserFunction;
+
 import com.konkov.streaming.model.AccountTransactionMetrics;
 import com.konkov.streaming.model.ConvertedTransaction;
+import com.konkov.streaming.model.DeadLetterMessage;
 import com.konkov.streaming.model.ExchangeRate;
 import com.konkov.streaming.model.Transaction;
 
@@ -27,14 +33,19 @@ import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsIni
 import org.apache.flink.streaming.api.datastream.BroadcastStream;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.KeyedStream;
+import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
+
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+
 import org.apache.flink.streaming.api.functions.windowing.ProcessWindowFunction;
+
 import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
 import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
 
 import org.apache.flink.util.Collector;
 
 import java.time.Duration;
+import java.util.Properties;
 
 public class StreamingApplication {
 
@@ -49,30 +60,31 @@ public class StreamingApplication {
         StreamExecutionEnvironment env =
                 StreamExecutionEnvironment.getExecutionEnvironment();
 
+        env.setParallelism(1);
+
         /*
          * ============================================================
          * 2. CHECKPOINTING
          * ============================================================
          */
 
-        // Создаём checkpoint каждые 10 секунд
-        env.enableCheckpointing(10_000);
+        env.enableCheckpointing(
+                AppConfig.CHECKPOINT_INTERVAL_MS
+        );
 
-        // Одновременно выполняется максимум один checkpoint
         env.getCheckpointConfig()
                 .setMaxConcurrentCheckpoints(1);
 
-        // Минимальная пауза между checkpoint'ами
         env.getCheckpointConfig()
-                .setMinPauseBetweenCheckpoints(5_000);
+                .setMinPauseBetweenCheckpoints(
+                        AppConfig.CHECKPOINT_MIN_PAUSE_MS
+                );
 
-        // Если checkpoint выполняется дольше минуты,
-        // считаем его неуспешным
         env.getCheckpointConfig()
-                .setCheckpointTimeout(60_000);
+                .setCheckpointTimeout(
+                        AppConfig.CHECKPOINT_TIMEOUT_MS
+                );
 
-        // Сохраняем externalized checkpoint
-        // даже после отмены job
         env.getCheckpointConfig()
                 .setExternalizedCheckpointRetention(
                         ExternalizedCheckpointRetention
@@ -85,56 +97,74 @@ public class StreamingApplication {
          * ============================================================
          */
 
-        Configuration config = new Configuration();
+        Configuration config =
+                new Configuration();
 
-        // Храним checkpoints в filesystem
         config.set(
                 CheckpointingOptions.CHECKPOINT_STORAGE,
                 "filesystem"
         );
 
-        // Путь для checkpoint'ов
         config.set(
                 CheckpointingOptions.CHECKPOINTS_DIRECTORY,
-                "file:///D:/Projects/flink-currency-streaming/checkpoints"
+                AppConfig.CHECKPOINT_DIRECTORY
         );
 
-        // Restart strategy = fixed delay
         config.set(
                 RestartStrategyOptions.RESTART_STRATEGY,
                 "fixed-delay"
         );
 
-        // Максимум 3 рестарта
         config.set(
                 RestartStrategyOptions
                         .RESTART_STRATEGY_FIXED_DELAY_ATTEMPTS,
-                3
+                AppConfig.RESTART_ATTEMPTS
         );
 
-        // Пауза между рестартами = 5 секунд
         config.set(
                 RestartStrategyOptions
                         .RESTART_STRATEGY_FIXED_DELAY_DELAY,
-                Duration.ofSeconds(5)
+                Duration.ofSeconds(
+                        AppConfig.RESTART_DELAY_SECONDS
+                )
         );
 
         env.configure(config);
 
+        /*
+         * ============================================================
+         * 4. COMMON CONFIGURATION
+         * ============================================================
+         */
+
         ObjectMapper objectMapper =
                 new ObjectMapper();
 
+        Properties kafkaSinkProperties =
+                new Properties();
+
+        kafkaSinkProperties.setProperty(
+                "transaction.timeout.ms",
+                AppConfig.KAFKA_TRANSACTION_TIMEOUT_MS
+        );
+
         /*
          * ============================================================
-         * 4. TRANSACTIONS KAFKA SOURCE
+         * 5. TRANSACTIONS KAFKA SOURCE
          * ============================================================
          */
 
         KafkaSource<String> transactionSource =
                 KafkaSource.<String>builder()
-                        .setBootstrapServers("localhost:9092")
-                        .setTopics("transactions")
-                        .setGroupId("flink-currency-converter")
+                        .setBootstrapServers(
+                                AppConfig.KAFKA_BOOTSTRAP_SERVERS
+                        )
+                        .setTopics(
+                                AppConfig.TRANSACTIONS_TOPIC
+                        )
+                        .setGroupId(
+                                AppConfig.TRANSACTIONS_CONSUMER_GROUP
+                        )
                         .setStartingOffsets(
                                 OffsetsInitializer.earliest()
                         )
@@ -151,37 +181,85 @@ public class StreamingApplication {
                 );
 
         /*
-         * JSON -> Transaction
+         * ============================================================
+         * 6. TRANSACTION PARSING + DLQ
+         * ============================================================
+         *
+         * Валидный JSON:
+         *
+         * transactions
+         *      ↓
+         * TransactionParserFunction
+         *      ↓
+         * Transaction
+         *
+         *
+         * Невалидный JSON:
+         *
+         * transactions
+         *      ↓
+         * TransactionParserFunction
+         *      ↓
+         * Side Output
+         *      ↓
+         * DeadLetterMessage
+         *      ↓
+         * transactions-dlq
          */
-        DataStream<Transaction> transactions =
-                transactionJson.map(
-                        new MapFunction<String, Transaction>() {
+
+        SingleOutputStreamOperator<Transaction> transactions =
+                transactionJson
+                        .process(
+                                new TransactionParserFunction()
+                        )
+                        .name(
+                                "Transaction JSON Parser"
+                        );
+
+        DataStream<DeadLetterMessage> deadLetters =
+                transactions.getSideOutput(
+                        TransactionParserFunction.DLQ_TAG
+                );
+
+        /*
+         * DeadLetterMessage -> JSON
+         */
+
+        DataStream<String> deadLetterJson =
+                deadLetters.map(
+                        new MapFunction<
+                                DeadLetterMessage,
+                                String>() {
 
                             @Override
-                            public Transaction map(
-                                    String json
+                            public String map(
+                                    DeadLetterMessage deadLetter
                             ) throws Exception {
 
-                                return objectMapper.readValue(
-                                        json,
-                                        Transaction.class
-                                );
+                                return objectMapper
+                                        .writeValueAsString(
+                                                deadLetter
+                                        );
                             }
                         }
                 );
 
         /*
          * ============================================================
-         * 5. EXCHANGE RATE KAFKA SOURCE
+         * 7. EXCHANGE RATE KAFKA SOURCE
          * ============================================================
          */
 
         KafkaSource<String> exchangeRateSource =
                 KafkaSource.<String>builder()
-                        .setBootstrapServers("localhost:9092")
-                        .setTopics("exchange-rates")
+                        .setBootstrapServers(
+                                AppConfig.KAFKA_BOOTSTRAP_SERVERS
+                        )
+                        .setTopics(
+                                AppConfig.EXCHANGE_RATES_TOPIC
+                        )
                         .setGroupId(
-                                "flink-exchange-rate-consumer"
+                                AppConfig.EXCHANGE_RATES_CONSUMER_GROUP
                         )
                         .setStartingOffsets(
                                 OffsetsInitializer.earliest()
@@ -201,9 +279,12 @@ public class StreamingApplication {
         /*
          * JSON -> ExchangeRate
          */
+
         DataStream<ExchangeRate> exchangeRates =
                 exchangeRateJson.map(
-                        new MapFunction<String, ExchangeRate>() {
+                        new MapFunction<
+                                String,
+                                ExchangeRate>() {
 
                             @Override
                             public ExchangeRate map(
@@ -220,7 +301,7 @@ public class StreamingApplication {
 
         /*
          * ============================================================
-         * 6. BROADCAST STATE
+         * 8. BROADCAST STATE
          * ============================================================
          */
 
@@ -242,7 +323,7 @@ public class StreamingApplication {
 
         /*
          * ============================================================
-         * 7. KEY TRANSACTIONS
+         * 9. KEY TRANSACTIONS
          * ============================================================
          */
 
@@ -254,13 +335,8 @@ public class StreamingApplication {
 
         /*
          * ============================================================
-         * 8. CURRENCY CONVERSION
+         * 10. CURRENCY CONVERSION
          * ============================================================
-         *
-         * Для controlled fault-tolerance теста parallelism = 1.
-         *
-         * Иначе каждый parallel subtask имеет собственный
-         * operator state и каждый может отдельно инициировать failure.
          */
 
         DataStream<ConvertedTransaction>
@@ -278,7 +354,7 @@ public class StreamingApplication {
 
         /*
          * ============================================================
-         * 9. EVENT TIME + WATERMARKS
+         * 11. EVENT TIME + WATERMARKS
          * ============================================================
          */
 
@@ -289,7 +365,10 @@ public class StreamingApplication {
                                 WatermarkStrategy
                                         .<ConvertedTransaction>
                                                 forBoundedOutOfOrderness(
-                                                Duration.ofSeconds(5)
+                                                Duration.ofSeconds(
+                                                        AppConfig
+                                                                .WATERMARK_OUT_OF_ORDER_SECONDS
+                                                )
                                         )
                                         .withIdleness(
                                                 Duration.ofMinutes(5)
@@ -306,7 +385,7 @@ public class StreamingApplication {
 
         /*
          * ============================================================
-         * 10. 5-MINUTE TUMBLING WINDOW
+         * 12. TUMBLING EVENT-TIME WINDOW
          * ============================================================
          */
 
@@ -317,7 +396,9 @@ public class StreamingApplication {
                         )
                         .window(
                                 TumblingEventTimeWindows.of(
-                                        Duration.ofMinutes(5)
+                                        Duration.ofMinutes(
+                                                AppConfig.WINDOW_SIZE_MINUTES
+                                        )
                                 )
                         )
                         .process(
@@ -369,14 +450,16 @@ public class StreamingApplication {
                                                         average
                                                 );
 
-                                        out.collect(result);
+                                        out.collect(
+                                                result
+                                        );
                                     }
                                 }
                         );
 
         /*
          * ============================================================
-         * 11. CONVERTED TRANSACTION -> JSON
+         * 13. CONVERTED TRANSACTION -> JSON
          * ============================================================
          */
 
@@ -401,7 +484,7 @@ public class StreamingApplication {
 
         /*
          * ============================================================
-         * 12. METRICS -> JSON
+         * 14. METRICS -> JSON
          * ============================================================
          */
 
@@ -426,20 +509,21 @@ public class StreamingApplication {
 
         /*
          * ============================================================
-         * 13. CONVERTED TRANSACTION KAFKA SINK
+         * 15. CONVERTED TRANSACTION KAFKA SINK
          * ============================================================
          */
 
         KafkaSink<String> convertedTransactionSink =
                 KafkaSink.<String>builder()
                         .setBootstrapServers(
-                                "localhost:9092"
+                                AppConfig.KAFKA_BOOTSTRAP_SERVERS
                         )
                         .setRecordSerializer(
                                 KafkaRecordSerializationSchema
                                         .builder()
                                         .setTopic(
-                                                "converted-transactions"
+                                                AppConfig
+                                                        .CONVERTED_TRANSACTIONS_TOPIC
                                         )
                                         .setValueSerializationSchema(
                                                 new SimpleStringSchema()
@@ -447,26 +531,34 @@ public class StreamingApplication {
                                         .build()
                         )
                         .setDeliveryGuarantee(
-                                DeliveryGuarantee.AT_LEAST_ONCE
+                                DeliveryGuarantee.EXACTLY_ONCE
+                        )
+                        .setTransactionalIdPrefix(
+                                AppConfig
+                                        .CONVERTED_TRANSACTIONAL_ID_PREFIX
+                        )
+                        .setKafkaProducerConfig(
+                                kafkaSinkProperties
                         )
                         .build();
 
         /*
          * ============================================================
-         * 14. METRICS KAFKA SINK
+         * 16. METRICS KAFKA SINK
          * ============================================================
          */
 
         KafkaSink<String> metricsSink =
                 KafkaSink.<String>builder()
                         .setBootstrapServers(
-                                "localhost:9092"
+                                AppConfig.KAFKA_BOOTSTRAP_SERVERS
                         )
                         .setRecordSerializer(
                                 KafkaRecordSerializationSchema
                                         .builder()
                                         .setTopic(
-                                                "transaction-metrics"
+                                                AppConfig
+                                                        .TRANSACTION_METRICS_TOPIC
                                         )
                                         .setValueSerializationSchema(
                                                 new SimpleStringSchema()
@@ -474,35 +566,82 @@ public class StreamingApplication {
                                         .build()
                         )
                         .setDeliveryGuarantee(
-                                DeliveryGuarantee.AT_LEAST_ONCE
+                                DeliveryGuarantee.EXACTLY_ONCE
+                        )
+                        .setTransactionalIdPrefix(
+                                AppConfig
+                                        .METRICS_TRANSACTIONAL_ID_PREFIX
+                        )
+                        .setKafkaProducerConfig(
+                                kafkaSinkProperties
                         )
                         .build();
 
         /*
          * ============================================================
-         * 15. OUTPUTS
+         * 17. DLQ KAFKA SINK
          * ============================================================
          */
 
-        // Для отладки
+        KafkaSink<String> deadLetterSink =
+                KafkaSink.<String>builder()
+                        .setBootstrapServers(
+                                AppConfig.KAFKA_BOOTSTRAP_SERVERS
+                        )
+                        .setRecordSerializer(
+                                KafkaRecordSerializationSchema
+                                        .builder()
+                                        .setTopic(
+                                                AppConfig
+                                                        .TRANSACTIONS_DLQ_TOPIC
+                                        )
+                                        .setValueSerializationSchema(
+                                                new SimpleStringSchema()
+                                        )
+                                        .build()
+                        )
+                        .setDeliveryGuarantee(
+                                DeliveryGuarantee.EXACTLY_ONCE
+                        )
+                        .setTransactionalIdPrefix(
+                                AppConfig
+                                        .DLQ_TRANSACTIONAL_ID_PREFIX
+                        )
+                        .setKafkaProducerConfig(
+                                kafkaSinkProperties
+                        )
+                        .build();
+
+        /*
+         * ============================================================
+         * 18. OUTPUTS
+         * ============================================================
+         */
+
+        // Для локальной отладки
         convertedTransactions.print();
 
-        // Оконная агрегация
+        // Оконные метрики
         metrics.print();
 
-        // Converted transactions -> Kafka
+        // Валидные сконвертированные транзакции
         convertedJson.sinkTo(
                 convertedTransactionSink
         );
 
-        // Window metrics -> Kafka
+        // Агрегированные метрики
         metricsJson.sinkTo(
                 metricsSink
         );
 
+        // Ошибочные входные сообщения
+        deadLetterJson.sinkTo(
+                deadLetterSink
+        );
+
         /*
          * ============================================================
-         * 16. START FLINK JOB
+         * 19. START FLINK JOB
          * ============================================================
          */
 
