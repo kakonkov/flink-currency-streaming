@@ -10,6 +10,9 @@ import org.apache.flink.connector.kafka.source.KafkaSource;
 import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
+import org.apache.flink.connector.kafka.sink.KafkaSink;
+import org.apache.flink.connector.base.DeliveryGuarantee;
 
 public class StreamingApplication {
 
@@ -74,7 +77,31 @@ public class StreamingApplication {
                         }
                 );
 
+        KafkaSink<String> sink = KafkaSink.<String>builder()
+                .setBootstrapServers("localhost:9092")
+                .setRecordSerializer(
+                        KafkaRecordSerializationSchema.builder()
+                                .setTopic("converted-transactions")
+                                .setValueSerializationSchema(new SimpleStringSchema())
+                                .build()
+                )
+                .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
+                .build();
+
+        DataStream<String> convertedJson =
+                convertedTransactions.map(
+                        new MapFunction<ConvertedTransaction, String>() {
+                            @Override
+                            public String map(
+                                    ConvertedTransaction transaction
+                            ) throws Exception {
+                                return objectMapper.writeValueAsString(transaction);
+                            }
+                        }
+                );
+
         convertedTransactions.print();
+        convertedJson.sinkTo(sink);
 
         env.execute("Kafka Currency Conversion Job");
     }
