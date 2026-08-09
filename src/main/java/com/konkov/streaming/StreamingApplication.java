@@ -248,7 +248,7 @@ public class StreamingApplication {
                                                 Duration.ofSeconds(5)
                                         )
                                         .withIdleness(
-                                                Duration.ofSeconds(10)
+                                                Duration.ofMinutes(5)
                                         )
                                         .withTimestampAssigner(
                                                 (
@@ -272,7 +272,7 @@ public class StreamingApplication {
                         )
                         .window(
                                 TumblingEventTimeWindows.of(
-                                        Duration.ofSeconds(10)
+                                        Duration.ofMinutes(5)
                                 )
                         )
                         .process(
@@ -328,6 +328,18 @@ public class StreamingApplication {
                                 }
                         );
 
+        DataStream<String> metricsJson =
+                metrics.map(
+                        new MapFunction<AccountTransactionMetrics, String>() {
+                            @Override
+                            public String map(
+                                    AccountTransactionMetrics metrics
+                            ) throws Exception {
+                                return objectMapper.writeValueAsString(metrics);
+                            }
+                        }
+                );
+
         /*
          * 8. CONVERT CONVERTED TRANSACTION TO JSON
          */
@@ -374,6 +386,22 @@ public class StreamingApplication {
                         )
                         .build();
 
+        KafkaSink<String> metricsSink =
+                KafkaSink.<String>builder()
+                        .setBootstrapServers("localhost:9092")
+                        .setRecordSerializer(
+                                KafkaRecordSerializationSchema.builder()
+                                        .setTopic("transaction-metrics")
+                                        .setValueSerializationSchema(
+                                                new SimpleStringSchema()
+                                        )
+                                        .build()
+                        )
+                        .setDeliveryGuarantee(
+                                DeliveryGuarantee.AT_LEAST_ONCE
+                        )
+                        .build();
+
         /*
          * 10. OUTPUTS
          */
@@ -388,6 +416,8 @@ public class StreamingApplication {
         convertedJson.sinkTo(
                 convertedTransactionSink
         );
+
+        metricsJson.sinkTo(metricsSink);
 
         /*
          * 11. START FLINK JOB
